@@ -69,7 +69,7 @@ if healthy; then
 fi
 
 echo "localproxy: WARNING: some CA certificates are still missing from the hash links or the bundle in $CERTS, so HTTPS may fail." >&2
-echo "localproxy: check the free space in / and /tmp, then run: update-ca-certificates --fresh" >&2
+echo "localproxy: check the free space in / and /tmp, then run: dpkg-reconfigure localproxy" >&2
 if [ "${LOCALPROXY_CA_STRICT:-}" = 1 ]; then
   exit 1
 fi
