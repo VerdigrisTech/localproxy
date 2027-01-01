@@ -1,36 +1,49 @@
 #!/bin/sh
-# Rebuilds the system CA store, then checks the result.
+# Rebuilds the system CA store, then checks that it can be used.
 #
-# OpenSSL and curl find a CA by its hash link (<hash>.0 in $CERTS), not in the
-# bundle file. `--fresh` deletes those links first. If the rehash that follows
-# fails or is cut short, every certificate is still there but no HTTPS
-# connection can be verified.
+# Depending on the program and the release, a CA is found by its hash link
+# (<hash>.0 in $CERTS) or in the bundle file, so both must be there. If the
+# rebuild fails part way, every certificate is still present but HTTPS cannot
+# verify any server.
+#
+# A store that cannot be repaired is only a warning, so that this package and
+# those that depend on it still get configured. An image build can make it an
+# error with LOCALPROXY_CA_STRICT=1. sudo drops exported variables, so use
+# `sudo LOCALPROXY_CA_STRICT=1 apt-get install ...`.
 set -e
 
 CERTS=/etc/ssl/certs
 
-hash_links() {
-  find "$CERTS" -maxdepth 1 -type l | grep -cE '/[0-9a-f]{8}\.[0-9]+$' || true
+# --fresh is required: without it, missing hash links are not recreated.
+rebuild() {
+  /usr/sbin/update-ca-certificates --fresh &&
+    [ -s "$CERTS/ca-certificates.crt" ] &&
+    hash_links_work
 }
 
-certificates() {
-  find "$CERTS" -maxdepth 1 -name '*.pem' | wc -l
+# Looks up one root by its hash link: the one AWS uses or, if the administrator
+# disabled it, the first in the store. -no-CAfile keeps OpenSSL 3 from finding
+# it in the bundle; -no_check_time ignores a device clock that is not set yet.
+hash_links_work() {
+  set -- "$CERTS/Amazon_Root_CA_1.pem" "$CERTS"/*.pem
+  [ -e "$1" ] || shift
+  openssl verify -no_check_time -no-CAfile -CApath "$CERTS" "$1" >/dev/null
 }
 
 if [ "$1" != "configure" ]; then
   exit 0
 fi
 
-if ! /usr/sbin/update-ca-certificates --fresh; then
-  echo "localproxy: update-ca-certificates failed; checking the hash links" >&2
+if rebuild; then
+  exit 0
 fi
 
-if [ "$(hash_links)" -lt "$(certificates)" ]; then
-  echo "localproxy: $(hash_links) hash links for $(certificates) certificates in $CERTS; running openssl rehash" >&2
-  openssl rehash "$CERTS" >/dev/null || true
+echo "localproxy: the CA store in $CERTS is not usable; rebuilding it again" >&2
+if rebuild; then
+  exit 0
 fi
 
-if [ "$(hash_links)" -eq 0 ]; then
-  echo "localproxy: no CA hash links in $CERTS, so HTTPS cannot verify any server" >&2
+echo "localproxy: WARNING: could not repair the CA store in $CERTS; HTTPS may not verify any server" >&2
+if [ "${LOCALPROXY_CA_STRICT:-}" = 1 ]; then
   exit 1
 fi
