@@ -1,2 +1,36 @@
 #!/bin/sh
-/usr/sbin/update-ca-certificates --fresh || true
+# Rebuilds the system CA store, then checks the result.
+#
+# OpenSSL and curl find a CA by its hash link (<hash>.0 in $CERTS), not in the
+# bundle file. `--fresh` deletes those links first. If the rehash that follows
+# fails or is cut short, every certificate is still there but no HTTPS
+# connection can be verified.
+set -e
+
+CERTS=/etc/ssl/certs
+
+hash_links() {
+  find "$CERTS" -maxdepth 1 -type l | grep -cE '/[0-9a-f]{8}\.[0-9]+$' || true
+}
+
+certificates() {
+  find "$CERTS" -maxdepth 1 -name '*.pem' | wc -l
+}
+
+if [ "$1" != "configure" ]; then
+  exit 0
+fi
+
+if ! /usr/sbin/update-ca-certificates --fresh; then
+  echo "localproxy: update-ca-certificates failed; checking the hash links" >&2
+fi
+
+if [ "$(hash_links)" -lt "$(certificates)" ]; then
+  echo "localproxy: $(hash_links) hash links for $(certificates) certificates in $CERTS; running openssl rehash" >&2
+  openssl rehash "$CERTS" >/dev/null || true
+fi
+
+if [ "$(hash_links)" -eq 0 ]; then
+  echo "localproxy: no CA hash links in $CERTS, so HTTPS cannot verify any server" >&2
+  exit 1
+fi
