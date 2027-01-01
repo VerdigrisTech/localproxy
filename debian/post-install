@@ -13,7 +13,10 @@
 # those that depend on it still get configured. An image build can make it an
 # error with LOCALPROXY_CA_STRICT=1. sudo drops exported variables, so use
 # `sudo LOCALPROXY_CA_STRICT=1 apt-get install ...`.
-set -e
+#
+# No `set -e`, and SIGPIPE is ignored: a message that cannot be written must
+# not stop a repair or leave the package half-configured.
+trap '' PIPE
 
 CERTS=/etc/ssl/certs
 NEW=$CERTS.localproxy-new
@@ -39,11 +42,14 @@ healthy() {
 roots=$(sed -n 's|^mozilla/|/usr/share/ca-certificates/&|p' /etc/ca-certificates.conf) || true
 wanted=$(($(echo "$roots" | grep -c .) * 2)) || true
 
+# An interrupted repair can leave its copy behind.
+rm -rf "$NEW"
 if healthy; then
   exit 0
 fi
 
 echo "localproxy: the CA store in $CERTS is incomplete; repairing it" >&2
+mkdir -p "$CERTS"
 openssl rehash "$CERTS" >/dev/null || true
 if healthy; then
   exit 0
@@ -53,7 +59,6 @@ fi
 # bundle but makes links only for a new certificate, hence the rehash. If its own
 # rehash fails, the second run skips that and still writes the bundle.
 # TMPDIR: /tmp can be full or missing.
-rm -rf "$NEW"
 if cp -a "$CERTS/." "$NEW"; then
   export TMPDIR="$NEW"
   update-ca-certificates --etccertsdir "$NEW" >/dev/null ||
@@ -69,7 +74,7 @@ if healthy; then
 fi
 
 echo "localproxy: WARNING: some CA certificates are still missing from the hash links or the bundle in $CERTS, so HTTPS may fail." >&2
-echo "localproxy: check the free space in / and /tmp, then run: dpkg-reconfigure localproxy" >&2
+echo "localproxy: check the free space in / and /tmp, reinstall ca-certificates, then run: dpkg --configure -a && dpkg-reconfigure localproxy" >&2
 if [ "${LOCALPROXY_CA_STRICT:-}" = 1 ]; then
   exit 1
 fi
