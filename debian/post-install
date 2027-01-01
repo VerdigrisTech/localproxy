@@ -1,10 +1,13 @@
 #!/bin/sh
-# Rebuilds the system CA store, then checks that it can be used.
+# Checks the system CA store and repairs it if it is incomplete.
 #
 # Depending on the program and the release, a CA is found by its hash link
-# (<hash>.0 in $CERTS) or in the bundle file, so both must be there. If the
-# rebuild fails part way, every certificate is still present but HTTPS cannot
-# verify any server.
+# (<hash>.0 in $CERTS) or in the bundle file, so every enabled Mozilla root must
+# be in both. Local CAs are not checked: they can be files that never verify.
+#
+# A healthy store is not touched. Repairs never use `--fresh`: it starts by
+# deleting every link, so a full disk or a power cut would then break HTTPS. A
+# rebuild is made in $NEW and moved in only if more certificates work there.
 #
 # A store that cannot be repaired is only a warning, so that this package and
 # those that depend on it still get configured. An image build can make it an
@@ -13,37 +16,60 @@
 set -e
 
 CERTS=/etc/ssl/certs
-
-# --fresh is required: without it, missing hash links are not recreated.
-rebuild() {
-  /usr/sbin/update-ca-certificates --fresh &&
-    [ -s "$CERTS/ca-certificates.crt" ] &&
-    hash_links_work
-}
-
-# Looks up one root by its hash link: the one AWS uses or, if the administrator
-# disabled it, the first in the store. -no-CAfile keeps OpenSSL 3 from finding
-# it in the bundle; -no_check_time ignores a device clock that is not set yet.
-hash_links_work() {
-  set -- "$CERTS/Amazon_Root_CA_1.pem" "$CERTS"/*.pem
-  [ -e "$1" ] || shift
-  openssl verify -no_check_time -no-CAfile -CApath "$CERTS" "$1" >/dev/null
-}
+NEW=$CERTS.localproxy-new
 
 if [ "$1" != "configure" ]; then
   exit 0
 fi
 
-if rebuild; then
+# Prints how many lookups of the enabled roots work in store $1, by link and in
+# the bundle. SSL_CERT_DIR keeps OpenSSL 3.0 from also using the default store;
+# -no_check_time ignores a device clock that is not set yet.
+score() {
+  for source in "-no-CAfile -CApath $1" "-no-CApath -CAfile $1/ca-certificates.crt"; do
+    # shellcheck disable=SC2086 # split into options and file names
+    SSL_CERT_DIR=/nonexistent openssl verify -no_check_time $source $roots </dev/null 2>/dev/null || true
+  done | grep -c ': OK$' || true
+}
+
+healthy() {
+  [ "$wanted" -gt 0 ] && [ "$(score "$CERTS")" -eq "$wanted" ]
+}
+
+roots=$(sed -n 's|^mozilla/|/usr/share/ca-certificates/&|p' /etc/ca-certificates.conf) || true
+wanted=$(($(echo "$roots" | grep -c .) * 2)) || true
+
+if healthy; then
   exit 0
 fi
 
-echo "localproxy: the CA store in $CERTS is not usable; rebuilding it again" >&2
-if rebuild; then
+echo "localproxy: the CA store in $CERTS is incomplete; repairing it" >&2
+openssl rehash "$CERTS" >/dev/null || true
+if healthy; then
   exit 0
 fi
 
-echo "localproxy: WARNING: could not repair the CA store in $CERTS; HTTPS may not verify any server" >&2
+# Without --fresh, update-ca-certificates adds certificates and rewrites the
+# bundle but makes links only for a new certificate, hence the rehash. If its own
+# rehash fails, the second run skips that and still writes the bundle.
+# TMPDIR: /tmp can be full or missing.
+rm -rf "$NEW"
+if cp -a "$CERTS/." "$NEW"; then
+  export TMPDIR="$NEW"
+  update-ca-certificates --etccertsdir "$NEW" >/dev/null ||
+    update-ca-certificates --etccertsdir "$NEW" >/dev/null || true
+  openssl rehash "$NEW" >/dev/null || true
+  if [ "$(score "$NEW")" -gt "$(score "$CERTS")" ]; then
+    mv -f "$NEW"/* "$CERTS/" || true
+  fi
+fi
+rm -rf "$NEW"
+if healthy; then
+  exit 0
+fi
+
+echo "localproxy: WARNING: some CA certificates are still missing from the hash links or the bundle in $CERTS, so HTTPS may fail." >&2
+echo "localproxy: check the free space in / and /tmp, then run: update-ca-certificates --fresh" >&2
 if [ "${LOCALPROXY_CA_STRICT:-}" = 1 ]; then
   exit 1
 fi
